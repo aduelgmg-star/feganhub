@@ -67,6 +67,8 @@ local Settings = {
     PlaceOrder = "1,2,3,4,5,6",
     PlaceOnlySpecified = false,
     FinishPlacingFirst = false,
+    UseCustomLane = true,
+    LaneDistance = 50,
     UpgradePriorityMode = "Same as Place Order",
     UpgradeOrder = "1,2,3,4,5,6",
     MacroName = "default_macro",
@@ -84,14 +86,28 @@ local Macro = {
 }
 
 -- Anti-AFK (Roblox Idled + Game IdleTimeout block)
+-- Roblox's own 20-minute idle disconnect.
 connectSignal(LocalPlayer.Idled, function()
-    if Settings.AntiAFK then
-        pcall(function()
-            VirtualUser:CaptureController()
-            VirtualUser:ClickButton2(Vector2.new(0, 0))
-        end)
-    end
+    if not Settings.AntiAFK then return end
+    -- Separate pcalls: some executors are missing CaptureController but still allow the click.
+    pcall(function() VirtualUser:CaptureController() end)
+    pcall(function() VirtualUser:ClickButton2(Vector2.new(0, 0)) end)
 end)
+
+-- Game AFK system: PixelTDClient.AutoStage fires Remotes.IdleTimeout after
+-- Config.IdleSeconds (900s) in the lobby, and the server then teleports the player
+-- to Config.AfkPlaceId. Resolve the remotes lazily and cache them.
+local IdleTimeoutRemote, RunActionRemote
+local function getIdleTimeoutRemote()
+    if IdleTimeoutRemote and IdleTimeoutRemote.Parent then return IdleTimeoutRemote end
+    IdleTimeoutRemote = Remotes and Remotes:FindFirstChild("IdleTimeout")
+    return IdleTimeoutRemote
+end
+local function getRunActionRemote()
+    if RunActionRemote and RunActionRemote.Parent then return RunActionRemote end
+    RunActionRemote = Remotes and Remotes:FindFirstChild("RunAction")
+    return RunActionRemote
+end
 
 -- Namecall hook for Anti-AFK (IdleTimeout) and Macro Recording (RunAction)
 local function handleRunActionRecord(action, ...)
@@ -156,16 +172,20 @@ local function handleRunActionRecord(action, ...)
     end
 end
 
+-- Real's namecallHook contract: fn(self, method, ...). Return a value to
+-- substitute the call's result, return nil/nothing to let the original run.
+-- So blocking requires returning a non-nil value; a bare `return` lets the
+-- original FireServer go through and the idle report still reaches the server.
 if STATE and STATE.namecallHook then
     STATE.namecallHook("FireServer", function(self, method, ...)
-        if Settings.AntiAFK and Remotes and self == Remotes:FindFirstChild("IdleTimeout") then
-            return -- block idle kick
+        if Settings.AntiAFK and self == getIdleTimeoutRemote() then
+            return true -- swallow the idle report: original FireServer never runs
         end
-        if Macro.Recording and Remotes and self == Remotes:FindFirstChild("RunAction") then
+        if Macro.Recording and self == getRunActionRemote() then
             local args = { ... }
             task.spawn(handleRunActionRecord, args[1], select(2, ...))
         end
-        return -- let original FireServer run
+        return nil -- let the original FireServer run
     end)
 end
 
@@ -560,6 +580,67 @@ local function findValidSpotNearEnemyBase(unitId)
     return bestX, bestY
 end
 
+-- ==========================================
+-- Smart Auto Play (single distance along enemy path)
+-- 0% = enemy base, 100% = our base
+-- ==========================================
+local function getLaneDistance()
+    return math.clamp(tonumber(Settings.LaneDistance) or 50, 0, 100)
+end
+
+local function pathPointAtPercent(pct)
+    local len = ClientState.pathLen
+    if type(len) ~= "number" or len <= 0 or not ClientState.pathPos then
+        return nil
+    end
+    local ok, px, py = pcall(ClientState.pathPos, math.clamp(pct, 0, 100) / 100 * len)
+    if ok and type(px) == "number" and type(py) == "number" then
+        return px, py
+    end
+    return nil
+end
+
+local function findValidSpotAround(unitId, px, py, maxRadius)
+    local vw = ClientState.VW or 480
+    for radius = 4, maxRadius or 40, 4 do
+        local steps = math.max(8, math.floor(radius))
+        for i = 0, steps - 1 do
+            local ang = (i / steps) * math.pi * 2
+            local x = math.clamp(px + math.cos(ang) * radius, 12, vw - 12)
+            local y = math.clamp(py + math.sin(ang) * radius, 36, 216)
+            if canPlaceUnitAt(unitId, x, y) then
+                return x, y
+            end
+        end
+    end
+    return nil
+end
+
+local function findCustomLaneSpot(unitId, slot)
+    local target = getLaneDistance()
+
+    -- Try the chosen distance first, then spread within +-10% of the lane.
+    local px, py = pathPointAtPercent(target)
+    if px then
+        local x, y = findValidSpotAround(unitId, px, py, 44)
+        if x then return x, y end
+    end
+
+    for step = 1, 10 do
+        for _, dir in ipairs({ 1, -1 }) do
+            local pct = target + step * dir
+            if pct >= 0 and pct <= 100 then
+                local qx, qy = pathPointAtPercent(pct)
+                if qx then
+                    local x, y = findValidSpotAround(unitId, qx, qy, 28)
+                    if x then return x, y end
+                end
+            end
+        end
+    end
+    return nil
+end
+
 local function findTowerBySerialOrPos(serial, x, y)
     if not G or not G.towers then return nil end
     for _, t in ipairs(G.towers) do
@@ -687,7 +768,12 @@ task.spawn(function()
             if currentPlaced < maxPlaced then
                 hasUnplacedSlots = true
                 if (G.money or 0) >= cost then
-                    local x, y = findValidSpotNearEnemyBase(u.id)
+                    local x, y
+                    if Settings.UseCustomLane then
+                        x, y = findCustomLaneSpot(u.id, u.slot)
+                    else
+                        x, y = findValidSpotNearEnemyBase(u.id)
+                    end
                     if x and y then
                         placeUnitAt(u.id, x, y)
                         task.wait(0.25)
@@ -801,6 +887,12 @@ end)
 -- ==========================================
 -- Luna UI Setup
 -- ==========================================
+-- Luna fires a "Luna Is Deprecated" notification on load using Icon = "warning"
+-- with ImageSource = "Material", but Luna's Material table has no "warning" key.
+-- GetIcon returns nil and the Image assignment throws. ConfirmLuna skips that notice.
+if getgenv then
+    getgenv().ConfirmLuna = true
+end
 local Luna = loadstring(game:HttpGet("https://raw.githubusercontent.com/Nebula-Softworks/Luna-Interface-Suite/master/source.lua", true))()
 
 local Window = Luna:CreateWindow({
@@ -935,16 +1027,52 @@ task.spawn(function()
     end)
 end)
 
--- Tab 1: Stage & Join
-local StageTab = Window:CreateTab({
-    Name = "Stage",
-    Icon = "view_in_ar",
+-- Tab: Main (dashboard)
+local MainTab = Window:CreateTab({
+    Name = "Main",
+    Icon = "home",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+local StatusParagraph = MainTab:CreateParagraph({
+    Title = "Status",
+    Text = "Not in a run.",
+})
+
+local function refreshStatus()
+    if not StatusParagraph then return end
+    local lines = {}
+    if G then
+        table.insert(lines, "State: " .. tostring(G.state))
+        table.insert(lines, "Mode: " .. tostring(G.runMode) .. "  |  Map: " .. tostring(G.runMap))
+        table.insert(lines, "Act: " .. tostring(G.runAct) .. "  |  Wave: " .. tostring(G.wave))
+        table.insert(lines, "Cash: " .. tostring(G.money) .. "  |  HP: " .. tostring(G.hp))
+    else
+        table.insert(lines, "Waiting for a run...")
+    end
+    table.insert(lines, "Autoplay distance: " .. tostring(Settings.LaneDistance) .. "%")
+    pcall(function()
+        StatusParagraph:Set({ Title = "Status", Text = table.concat(lines, "\n") })
+    end)
+end
+
+MainTab:CreateButton({
+    Name = "Refresh Status",
+    Description = "Reads the current run info from the game",
+    Callback = refreshStatus,
+})
+
+-- Tab: Farm (stage selection and joining)
+local FarmTab = Window:CreateTab({
+    Name = "Farm",
+    Icon = "computer",
     ImageSource = "Material",
     ShowTitle = true,
 })
 
 local MapDropdown
-StageTab:CreateDropdown({
+FarmTab:CreateDropdown({
     Name = "Select Mode",
     Description = "Choose game mode",
     Options = MODES,
@@ -963,7 +1091,7 @@ StageTab:CreateDropdown({
     end,
 }, "APD_Mode")
 
-MapDropdown = StageTab:CreateDropdown({
+MapDropdown = FarmTab:CreateDropdown({
     Name = "Select Map",
     Description = "Choose stage map",
     Options = getMapsForMode(Settings.Mode),
@@ -974,7 +1102,7 @@ MapDropdown = StageTab:CreateDropdown({
     end,
 }, "APD_Map")
 
-StageTab:CreateDropdown({
+FarmTab:CreateDropdown({
     Name = "Select Difficulty",
     Description = "Choose stage difficulty",
     Options = DIFFICULTIES,
@@ -985,7 +1113,7 @@ StageTab:CreateDropdown({
     end,
 }, "APD_Difficulty")
 
-StageTab:CreateSlider({
+FarmTab:CreateSlider({
     Name = "Act",
     Range = { 1, 6 },
     Increment = 1,
@@ -995,7 +1123,7 @@ StageTab:CreateSlider({
     end,
 }, "APD_Act")
 
-StageTab:CreateButton({
+FarmTab:CreateButton({
     Name = "Join Selected Stage Now",
     Description = "Immediately start the selected mode/map/act",
     Callback = function()
@@ -1003,7 +1131,7 @@ StageTab:CreateButton({
     end,
 })
 
-StageTab:CreateToggle({
+FarmTab:CreateToggle({
     Name = "Auto Join",
     Description = "Automatically join selected stage when in menu",
     CurrentValue = false,
@@ -1012,7 +1140,7 @@ StageTab:CreateToggle({
     end,
 }, "APD_AutoJoin")
 
-StageTab:CreateToggle({
+FarmTab:CreateToggle({
     Name = "Auto Retry",
     Description = "Automatically restart stage when match ends",
     CurrentValue = false,
@@ -1021,7 +1149,7 @@ StageTab:CreateToggle({
     end,
 }, "APD_AutoRetry")
 
-StageTab:CreateToggle({
+FarmTab:CreateToggle({
     Name = "Auto Start Waves",
     Description = "Enable built-in Auto Start",
     CurrentValue = false,
@@ -1033,7 +1161,7 @@ StageTab:CreateToggle({
     end,
 }, "APD_AutoStart")
 
-StageTab:CreateToggle({
+FarmTab:CreateToggle({
     Name = "Auto Skip Waves",
     Description = "Enable built-in Auto Skip",
     CurrentValue = false,
@@ -1045,58 +1173,20 @@ StageTab:CreateToggle({
     end,
 }, "APD_AutoSkip")
 
--- Tab 2: Auto Play & Anti-AFK
-local FarmTab = Window:CreateTab({
-    Name = "Auto Play",
-    Icon = "view_in_ar",
+-- Tab: Priority (placement & upgrade priority)
+local PriorityTab = Window:CreateTab({
+    Name = "Priority",
+    Icon = "format_list_bulleted",
     ImageSource = "Material",
     ShowTitle = true,
 })
 
-FarmTab:CreateToggle({
-    Name = "Anti-AFK",
-    Description = "Prevents Roblox idle kick and blocks game IdleTimeout",
-    CurrentValue = true,
-    Callback = function(val)
-        Settings.AntiAFK = val
-    end,
-}, "APD_AntiAFK")
-
-FarmTab:CreateToggle({
-    Name = "Auto Play",
-    Description = "Automatically places your equipped units on valid spots",
-    CurrentValue = false,
-    Callback = function(val)
-        Settings.AutoPlay = val
-    end,
-}, "APD_AutoPlay")
-
-FarmTab:CreateToggle({
-    Name = "Auto Upgrade",
-    Description = "Automatically upgrades placed units when you have enough cash",
-    CurrentValue = true,
-    Callback = function(val)
-        Settings.AutoUpgrade = val
-    end,
-}, "APD_AutoUpgrade")
-
-FarmTab:CreateToggle({
-    Name = "Auto Ability",
-    Description = "Automatically activates unit abilities when ready",
-    CurrentValue = true,
-    Callback = function(val)
-        Settings.AutoAbility = val
-    end,
-}, "APD_AutoAbility")
-
-FarmTab:CreateSection("Placement & Upgrade Priority")
-
-local LoadoutParagraph = FarmTab:CreateParagraph({
+local LoadoutParagraph = PriorityTab:CreateParagraph({
     Title = "Equipped Slots",
     Text = formatLoadoutText(),
 })
 
-FarmTab:CreateButton({
+PriorityTab:CreateButton({
     Name = "Refresh Equipped Slots",
     Description = "Updates the slot list above to match your current team",
     Callback = function()
@@ -1108,7 +1198,7 @@ FarmTab:CreateButton({
     end,
 })
 
-FarmTab:CreateDropdown({
+PriorityTab:CreateDropdown({
     Name = "Place First Mode",
     Description = "Choose which unit/slot Auto Play places first",
     Options = {
@@ -1129,7 +1219,7 @@ FarmTab:CreateDropdown({
     end,
 }, "APD_PlacePriorityMode")
 
-FarmTab:CreateInput({
+PriorityTab:CreateInput({
     Name = "Custom Place Order",
     Description = "Comma-separated slot numbers or unit names (e.g. 4,1,2,3,5,6)",
     PlaceholderText = "1,2,3,4,5,6",
@@ -1142,7 +1232,7 @@ FarmTab:CreateInput({
     end,
 }, "APD_PlaceOrder")
 
-FarmTab:CreateToggle({
+PriorityTab:CreateToggle({
     Name = "Place Only Specified",
     Description = "Only place slots/names listed in Custom Place Order",
     CurrentValue = false,
@@ -1151,7 +1241,7 @@ FarmTab:CreateToggle({
     end,
 }, "APD_PlaceOnlySpecified")
 
-FarmTab:CreateToggle({
+PriorityTab:CreateToggle({
     Name = "Finish Placing Before Upgrading",
     Description = "Place all priority units to max limit before spending cash on upgrades",
     CurrentValue = false,
@@ -1160,7 +1250,7 @@ FarmTab:CreateToggle({
     end,
 }, "APD_FinishPlacingFirst")
 
-FarmTab:CreateDropdown({
+PriorityTab:CreateDropdown({
     Name = "Upgrade Priority",
     Description = "Choose which placed units Auto Upgrade focuses on first",
     Options = {
@@ -1178,7 +1268,7 @@ FarmTab:CreateDropdown({
     end,
 }, "APD_UpgradePriorityMode")
 
-FarmTab:CreateInput({
+PriorityTab:CreateInput({
     Name = "Custom Upgrade Order",
     Description = "Used when Upgrade Priority is 'Custom Order' (e.g. 4,1,2)",
     PlaceholderText = "1,2,3,4,5,6",
@@ -1191,10 +1281,68 @@ FarmTab:CreateInput({
     end,
 }, "APD_UpgradeOrder")
 
+-- Tab: AutoPlay
+local AutoPlayTab = Window:CreateTab({
+    Name = "AutoPlay",
+    Icon = "sports_esports",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+AutoPlayTab:CreateToggle({
+    Name = "Anti-AFK",
+    Description = "Prevents Roblox idle kick and blocks game IdleTimeout",
+    CurrentValue = true,
+    Callback = function(val)
+        Settings.AntiAFK = val
+    end,
+}, "APD_AntiAFK")
+
+AutoPlayTab:CreateToggle({
+    Name = "Auto Play",
+    Description = "Automatically places your equipped units on valid spots",
+    CurrentValue = false,
+    Callback = function(val)
+        Settings.AutoPlay = val
+    end,
+}, "APD_AutoPlay")
+
+AutoPlayTab:CreateToggle({
+    Name = "Auto Upgrade",
+    Description = "Automatically upgrades placed units when you have enough cash",
+    CurrentValue = true,
+    Callback = function(val)
+        Settings.AutoUpgrade = val
+    end,
+}, "APD_AutoUpgrade")
+
+-- Smart Auto Play: one distance % along the enemy path (0% enemy base, 100% our base)
+AutoPlayTab:CreateSection("Smart Auto Play")
+
+AutoPlayTab:CreateSlider({
+    Name = "Autoplay Distance",
+    Description = "Where on the lane towers get placed. 0% = enemy base, 100% = our base",
+    Range = { 0, 100 },
+    Increment = 0.1,
+    CurrentValue = 50,
+    Callback = function(val)
+        Settings.LaneDistance = val
+    end,
+}, "APD_AutoPlayDistance")
+
+AutoPlayTab:CreateToggle({
+    Name = "Enabled",
+    Description = "When on, Auto Play places towers at the Autoplay Distance above",
+    CurrentValue = true,
+    Callback = function(val)
+        Settings.UseCustomLane = val
+    end,
+}, "APD_UseCustomLane")
+
 -- Tab 3: Macro
 local MacroTab = Window:CreateTab({
     Name = "Macro",
-    Icon = "view_in_ar",
+    Icon = "description",
     ImageSource = "Material",
     ShowTitle = true,
 })
@@ -1291,10 +1439,58 @@ MacroTab:CreateButton({
     end,
 })
 
+-- Tab: Ability
+local AbilityTab = Window:CreateTab({
+    Name = "Ability",
+    Icon = "device_hub",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+AbilityTab:CreateParagraph({
+    Title = "Auto Ability",
+    Text = "Activates each placed unit's ability automatically as soon as it is off cooldown.",
+})
+
+AbilityTab:CreateToggle({
+    Name = "Auto Ability",
+    Description = "Automatically activates unit abilities when ready",
+    CurrentValue = true,
+    Callback = function(val)
+        Settings.AutoAbility = val
+    end,
+}, "APD_AutoAbility")
+
+-- Tab: Shop
+local ShopTab = Window:CreateTab({
+    Name = "Shop",
+    Icon = "shopping_cart",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+ShopTab:CreateParagraph({
+    Title = "Shop",
+    Text = "No shop automation for Anime Pixel Defense yet.",
+})
+
+-- Tab: Event
+local EventTab = Window:CreateTab({
+    Name = "Event",
+    Icon = "local_activity",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+EventTab:CreateParagraph({
+    Title = "Event",
+    Text = "Event maps are played through the Farm tab: set Mode to Event, pick a map and join.",
+})
+
 -- Tab 4: Misc (Config, Auto Save Config, Make Config)
 local MiscTab = Window:CreateTab({
     Name = "Misc",
-    Icon = "view_in_ar",
+    Icon = "settings",
     ImageSource = "Material",
     ShowTitle = true,
 })
@@ -1357,6 +1553,88 @@ end)
 if MiscTab.BuildConfigSection then
     MiscTab:BuildConfigSection()
 end
+
+-- Tab: Theme
+local ThemeTab = Window:CreateTab({
+    Name = "Theme",
+    Icon = "settings",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+local function applyThemeGradient(c1, c2, c3)
+    Luna.ThemeGradient = ColorSequence.new{
+        ColorSequenceKeypoint.new(0.00, c1),
+        ColorSequenceKeypoint.new(0.50, c2),
+        ColorSequenceKeypoint.new(1.00, c3),
+    }
+    local hui = gethui and gethui() or game:GetService("CoreGui")
+    local ui = hui:FindFirstChild("Luna UI") or game:GetService("CoreGui"):FindFirstChild("Luna UI")
+    local remote = ui and ui:FindFirstChild("ThemeRemote", true)
+    if remote then
+        remote.Value = not remote.Value
+    end
+end
+
+ThemeTab:CreateParagraph({
+    Title = "Theme",
+    Text = "Pick a gradient accent for the interface.",
+})
+
+local themes = {
+    ["Ocean"] = { Color3.fromRGB(117, 164, 206), Color3.fromRGB(123, 201, 201), Color3.fromRGB(224, 138, 184) },
+    ["Sunset"] = { Color3.fromRGB(255, 145, 77), Color3.fromRGB(255, 94, 98), Color3.fromRGB(255, 195, 113) },
+    ["Purple"] = { Color3.fromRGB(160, 120, 255), Color3.fromRGB(99, 179, 237), Color3.fromRGB(236, 110, 173) },
+    ["Emerald"] = { Color3.fromRGB(67, 206, 162), Color3.fromRGB(24, 160, 251), Color3.fromRGB(147, 237, 199) },
+    ["Mono"] = { Color3.fromRGB(235, 235, 235), Color3.fromRGB(160, 160, 160), Color3.fromRGB(235, 235, 235) },
+}
+
+for name, colors in pairs(themes) do
+    ThemeTab:CreateButton({
+        Name = name,
+        Description = "Apply the " .. name .. " gradient",
+        Callback = function()
+            applyThemeGradient(colors[1], colors[2], colors[3])
+        end,
+    })
+end
+
+-- Tab: Test
+local TestTab = Window:CreateTab({
+    Name = "Test",
+    Icon = "settings",
+    ImageSource = "Material",
+    ShowTitle = true,
+})
+
+TestTab:CreateParagraph({
+    Title = "Diagnostics",
+    Text = "Prints hub status to the developer console: game state, path length, towers and Autoplay Distance.",
+})
+
+TestTab:CreateButton({
+    Name = "Print Debug Info",
+    Callback = function()
+        local towers = 0
+        if G and G.towers then
+            for _, t in ipairs(G.towers) do
+                if not t.minion and not t.remote then
+                    towers += 1
+                end
+            end
+        end
+        print(string.format(
+            "[APD] state=%s act=%s money=%s towers=%d pathLen=%s distance=%s%% enabled=%s",
+            tostring(G and G.state),
+            tostring(G and G.runAct),
+            tostring(G and G.money),
+            towers,
+            tostring(ClientState.pathLen),
+            tostring(Settings.LaneDistance),
+            tostring(Settings.UseCustomLane)
+        ))
+    end,
+})
 
 if Luna.LoadAutoloadConfig then
     pcall(function()
